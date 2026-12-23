@@ -6202,8 +6202,9 @@ void BbcMachineConfigureFiling(BbcMachine* bbc, int slot) {
   if (bbc == NULL || !bbc->master) {
     return;
   }
-  // Location 11 bit 6: clear is NODIR.
-  bbc->cmos[25] = (uint8_t)(bbc->cmos[25] & (uint8_t)~0x40);
+  // Location 11 bit 6 set is NODIR. ADFS then leaves the drive alone, so a
+  // Master with no disc still reaches BASIC.
+  bbc->cmos[25] = (uint8_t)(bbc->cmos[25] | 0x40);
   if (slot >= 0 && slot <= 15) {
     // Location 5 low nibble is CONFIGURE FILE.
     bbc->cmos[19] = (uint8_t)((bbc->cmos[19] & 0xf0) | (slot & 0x0f));
@@ -6699,12 +6700,12 @@ bool BbcMachineSetModel(BbcMachine* bbc, int model) {
     // filing system 13 (ADFS). MOS replaces them if its own checksum fails.
     // Location 0 (CMOS byte 14) is the Econet station number (1-254); 0 and
     // 255 are invalid and make ANFS print "Badly configured station number".
-    // Location 11 bit 6 is DIR/NODIR. Leave NODIR set so ADFS and DFS do not
-    // wait on an empty drive before the language starts; *ROMS and friends
-    // live in the Terminal ROM and need that prompt.
+    // Location 11 bit 6 set is NODIR. Leave it set so ADFS does not wait on
+    // an empty drive before the language starts; *ROMS and friends live in
+    // the Terminal ROM and need that prompt.
     static const uint8_t kCmosUser[] = {
         0xfe, 0xfe, 0x00, 0xeb, 0x00, 0xcd, 0xff, 0xff, 0x15, 0x00, 0x17,
-        0x08, 0x32, 0x08, 0x0a, 0x2d, 0x82,
+        0x48, 0x32, 0x08, 0x0a, 0x2d, 0x82,
     };
     int byte;
     bool blank = true;
