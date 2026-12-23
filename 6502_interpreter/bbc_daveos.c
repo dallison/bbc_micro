@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -62,7 +63,16 @@ static uint8_t* g_pixels = NULL;
 static char g_shm_name[64];
 static int g_win_w = 640;
 static int g_win_h = 512;
+static int g_saved_w = 640;
+static int g_saved_h = 512;
+static int g_screen_w = 0;
+static int g_screen_h = 0;
+static int g_view_x = 0;
+static int g_view_y = 0;
+static int g_view_w = 640;
+static int g_view_h = 512;
 static uint32_t g_stride = 640 * 4;
+static size_t g_map_bytes = 0;
 static uint8_t g_prev_fb[BBC_FB_WIDTH * BBC_FB_HEIGHT * 3];
 static int g_prev_src_w = 0;
 static int g_prev_src_h = 0;
@@ -76,6 +86,10 @@ static int g_ptr_x = 0;
 static int g_ptr_y = 0;
 static bool g_ptr_valid = false;
 static bool g_focused = true;
+static int g_pcm_fd = -1;
+static volatile int g_audio_run = 0;
+static pthread_t g_audio_thread;
+static int g_audio_started = 0;
 
 static uint64_t MonoNs(void) {
   struct timespec ts;
@@ -382,6 +396,8 @@ static bool HostQuitChord(void) {
   return g_alt_l || g_alt_r || g_gui_l || g_gui_r;
 }
 
+static void ToggleFullscreen(void);
+
 static void PressHid(uint32_t usage) {
   int column = 0;
   int row = 0;
@@ -391,6 +407,12 @@ static void PressHid(uint32_t usage) {
   // F11, Alt+Q, Alt+F4, and GUI+Q (Cmd-Q on a Mac keyboard) quit.
   if (usage == 0x44 || (HostQuitChord() && (usage == 0x14 || usage == 0x3d))) {
     g_running = false;
+    return;
+  }
+  // Alt+Return / Alt+F (Cmd+Return / Cmd+F on a Mac keyboard) toggles
+  // fullscreen.
+  if (HostQuitChord() && (usage == 0x28 || usage == 0x58 || usage == 0x09)) {
+    ToggleFullscreen();
     return;
   }
   if (usage == 0x45) {
@@ -522,8 +544,9 @@ static void ReleaseHid(uint32_t usage) {
 static bool MakeShm(const char* name, size_t bytes) {
   void* p;
   if (g_pixels != NULL) {
-    munmap(g_pixels, (size_t)g_stride * (size_t)g_win_h);
+    munmap(g_pixels, g_map_bytes);
     g_pixels = NULL;
+    g_map_bytes = 0;
   }
   if (g_shm_fd >= 0) {
     close(g_shm_fd);
@@ -549,6 +572,7 @@ static bool MakeShm(const char* name, size_t bytes) {
   }
   memset(p, 0, bytes);
   g_pixels = (uint8_t*)p;
+  g_map_bytes = bytes;
   return true;
 }
 
@@ -597,6 +621,32 @@ static bool DamageAll(void) {
   return ok;
 }
 
+static void ComputeViewport(void) {
+  if (!BbcSessionFullscreen()) {
+    g_view_x = 0;
+    g_view_y = 0;
+    g_view_w = g_win_w < 1 ? 1 : g_win_w;
+    g_view_h = g_win_h < 1 ? 1 : g_win_h;
+    return;
+  }
+  // Fit a 4:3 CRT picture in the middle of the screen.
+  if (g_win_w * 3 >= g_win_h * 4) {
+    g_view_h = g_win_h;
+    g_view_w = (g_win_h * 4 + 1) / 3;
+  } else {
+    g_view_w = g_win_w;
+    g_view_h = (g_win_w * 3 + 2) / 4;
+  }
+  if (g_view_w < 1) {
+    g_view_w = 1;
+  }
+  if (g_view_h < 1) {
+    g_view_h = 1;
+  }
+  g_view_x = (g_win_w - g_view_w) / 2;
+  g_view_y = (g_win_h - g_view_h) / 2;
+}
+
 static bool ResizeWindow(int w, int h) {
   if (w < 1) {
     w = 1;
@@ -607,11 +657,52 @@ static bool ResizeWindow(int w, int h) {
   g_win_w = w;
   g_win_h = h;
   g_stride = (uint32_t)w * 4u;
+  ComputeViewport();
   if (!MakeShm(g_shm_name, (size_t)g_stride * (size_t)g_win_h)) {
     return false;
   }
   g_force_full_blit = true;
   return AttachBuffer();
+}
+
+static bool SendConfigure(bool fullscreen) {
+  phaser_davewm_ClientMessage* msg = phaser_davewm_ClientMessage_new(1024);
+  phaser_davewm_Configure* cfg =
+      phaser_davewm_ClientMessage_mutable_configure(msg);
+  bool ok;
+  phaser_davewm_Configure_set_id(cfg, g_wm.window_id);
+  phaser_davewm_Configure_set_x(cfg, -1);
+  phaser_davewm_Configure_set_y(cfg, -1);
+  phaser_davewm_Configure_set_width(cfg, 0);
+  phaser_davewm_Configure_set_height(cfg, 0);
+  phaser_davewm_Configure_set_fullscreen(cfg, fullscreen);
+  phaser_davewm_Configure_free(cfg);
+  ok = PublishRequest(msg);
+  phaser_davewm_ClientMessage_free(msg);
+  return ok;
+}
+
+static void ToggleFullscreen(void) {
+  bool full;
+  if (g_wm.window_id == 0 || g_screen_w <= 0 || g_screen_h <= 0) {
+    return;
+  }
+  ReleaseAllKeys();
+  full = !BbcSessionFullscreen();
+  BbcSessionSetFullscreen(full);
+  if (full) {
+    g_saved_w = g_win_w;
+    g_saved_h = g_win_h;
+  }
+  if (!SendConfigure(full)) {
+    BbcSessionSetFullscreen(!full);
+    return;
+  }
+  if (full) {
+    (void)ResizeWindow(g_screen_w, g_screen_h);
+  } else {
+    (void)ResizeWindow(g_saved_w, g_saved_h);
+  }
 }
 
 static void BlitFrame(void) {
@@ -638,8 +729,10 @@ static void BlitFrame(void) {
     height = BBC_FB_HEIGHT;
   }
   src = BbcFramebuffer(g_cpu.bbc);
+  ComputeViewport();
   full = g_force_full_blit || width != g_prev_src_w || height != g_prev_src_h ||
-         g_win_w != g_prev_win_w || g_win_h != g_prev_win_h;
+         g_win_w != g_prev_win_w || g_win_h != g_prev_win_h ||
+         BbcSessionFullscreen();
   for (y = 0; y < height; y++) {
     const uint8_t* srow = src + (size_t)y * BBC_FB_WIDTH * 3;
     uint8_t* prow = g_prev_fb + (size_t)y * BBC_FB_WIDTH * 3;
@@ -659,8 +752,12 @@ static void BlitFrame(void) {
   if (dirty0 < 0) {
     return;
   }
-  for (y = 0; y < g_win_h; y++) {
-    int sy = y * height / g_win_h;
+  if (full && (g_view_x > 0 || g_view_y > 0 || g_view_w != g_win_w ||
+               g_view_h != g_win_h)) {
+    memset(g_pixels, 0, g_map_bytes);
+  }
+  for (y = 0; y < g_view_h; y++) {
+    int sy = y * height / g_view_h;
     int x;
     uint8_t* row;
     if (sy >= height) {
@@ -669,9 +766,9 @@ static void BlitFrame(void) {
     if (!full && (sy < dirty0 || sy > dirty1)) {
       continue;
     }
-    row = g_pixels + (size_t)y * g_stride;
-    for (x = 0; x < g_win_w; x++) {
-      int sx = x * width / g_win_w;
+    row = g_pixels + (size_t)(g_view_y + y) * g_stride + (size_t)g_view_x * 4;
+    for (x = 0; x < g_view_w; x++) {
+      int sx = x * width / g_view_w;
       const uint8_t* p;
       uint32_t color;
       if (sx >= width) {
@@ -689,10 +786,14 @@ static void UpdatePointer(void) {
   if (g_cpu.bbc == NULL || BbcMachineJoystickRemoteActive(g_cpu.bbc)) {
     return;
   }
-  if (g_ptr_valid && g_ptr_x >= 0 && g_ptr_y >= 0 && g_ptr_x < g_win_w &&
-      g_ptr_y < g_win_h && g_win_w > 1 && g_win_h > 1) {
-    BbcMachineSetAnalogue(g_cpu.bbc, 0, g_ptr_x * 65535 / (g_win_w - 1));
-    BbcMachineSetAnalogue(g_cpu.bbc, 1, g_ptr_y * 65535 / (g_win_h - 1));
+  ComputeViewport();
+  if (g_ptr_valid && g_ptr_x >= g_view_x && g_ptr_y >= g_view_y &&
+      g_ptr_x < g_view_x + g_view_w && g_ptr_y < g_view_y + g_view_h &&
+      g_view_w > 1 && g_view_h > 1) {
+    int px = g_ptr_x - g_view_x;
+    int py = g_ptr_y - g_view_y;
+    BbcMachineSetAnalogue(g_cpu.bbc, 0, px * 65535 / (g_view_w - 1));
+    BbcMachineSetAnalogue(g_cpu.bbc, 1, py * 65535 / (g_view_h - 1));
   } else {
     BbcMachineSetAnalogue(g_cpu.bbc, 0, 0x8000);
     BbcMachineSetAnalogue(g_cpu.bbc, 1, 0x8000);
@@ -848,6 +949,10 @@ static bool WaitHello(void) {
         PhaserBytes err = phaser_davewm_HelloReply_error(reply);
         ok = phaser_davewm_HelloReply_client_id(reply) == g_wm.client_id &&
              (err.data == NULL || err.size == 0);
+        if (ok) {
+          g_screen_w = (int)phaser_davewm_HelloReply_screen_width(reply);
+          g_screen_h = (int)phaser_davewm_HelloReply_screen_height(reply);
+        }
         phaser_free(err.data);
         phaser_davewm_HelloReply_free(reply);
       }
@@ -948,13 +1053,23 @@ static bool OpenWindow(void) {
     phaser_davewm_CreateWindow* cw =
         phaser_davewm_ClientMessage_mutable_create_window(msg);
     const char* title = "BBC Micro";
+    bool full = BbcSessionFullscreen() && g_screen_w > 0 && g_screen_h > 0;
+    if (full) {
+      g_win_w = g_screen_w;
+      g_win_h = g_screen_h;
+      g_stride = (uint32_t)g_win_w * 4u;
+    } else {
+      BbcSessionSetFullscreen(false);
+    }
+    ComputeViewport();
     phaser_davewm_CreateWindow_set_title(cw, (const uint8_t*)title,
                                          strlen(title));
-    phaser_davewm_CreateWindow_set_width(cw, (uint32_t)g_win_w);
-    phaser_davewm_CreateWindow_set_height(cw, (uint32_t)g_win_h);
+    phaser_davewm_CreateWindow_set_width(cw, (uint32_t)g_saved_w);
+    phaser_davewm_CreateWindow_set_height(cw, (uint32_t)g_saved_h);
     phaser_davewm_CreateWindow_set_x(cw, -1);
     phaser_davewm_CreateWindow_set_y(cw, -1);
     phaser_davewm_CreateWindow_set_client_id(cw, g_wm.client_id);
+    phaser_davewm_CreateWindow_set_fullscreen(cw, full);
     phaser_davewm_CreateWindow_free(cw);
     if (!PublishRequest(msg)) {
       phaser_davewm_ClientMessage_free(msg);
@@ -976,6 +1091,89 @@ static bool OpenWindow(void) {
   return true;
 }
 
+static void* AudioThread(void* unused) {
+  int16_t mono[480];
+  int16_t stereo[960];
+  (void)unused;
+  while (g_audio_run) {
+    int got = 0;
+    int i;
+    uint64_t t0 = MonoNs();
+    if (g_ready && g_cpu.bbc != NULL) {
+      got = BbcMachineReadAudio(g_cpu.bbc, mono, 480);
+    }
+    if (got < 480) {
+      memset(mono + got, 0, (size_t)(480 - got) * sizeof(int16_t));
+    }
+    for (i = 0; i < 480; i++) {
+      stereo[i * 2] = mono[i];
+      stereo[i * 2 + 1] = mono[i];
+    }
+    if (g_pcm_fd >= 0) {
+      const uint8_t* p = (const uint8_t*)stereo;
+      size_t left = sizeof(stereo);
+      while (left > 0 && g_audio_run) {
+        ssize_t n = write(g_pcm_fd, p, left);
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          g_audio_run = 0;
+          break;
+        }
+        if (n == 0) {
+          break;
+        }
+        p += n;
+        left -= (size_t)n;
+      }
+    }
+    {
+      uint64_t elapsed = MonoNs() - t0;
+      if (elapsed < 10000000ull) {
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = (long)(10000000ull - elapsed);
+        nanosleep(&ts, NULL);
+      }
+    }
+  }
+  return NULL;
+}
+
+static void StartAudio(void) {
+  g_pcm_fd = open("/dev/pcm0", O_WRONLY);
+  if (g_pcm_fd < 0) {
+    fprintf(stderr, "bbc: /dev/pcm0: %s\n", strerror(errno));
+    return;
+  }
+  g_audio_run = 1;
+  if (pthread_create(&g_audio_thread, NULL, AudioThread, NULL) != 0) {
+    g_audio_run = 0;
+    close(g_pcm_fd);
+    g_pcm_fd = -1;
+    return;
+  }
+  g_audio_started = 1;
+}
+
+static void StopAudio(void) {
+  if (!g_audio_started) {
+    if (g_pcm_fd >= 0) {
+      close(g_pcm_fd);
+      g_pcm_fd = -1;
+    }
+    return;
+  }
+  g_audio_run = 0;
+  pthread_join(g_audio_thread, NULL);
+  g_audio_started = 0;
+  if (g_pcm_fd >= 0) {
+    close(g_pcm_fd);
+    g_pcm_fd = -1;
+  }
+}
+
 int main(int argc, char** argv) {
   int status = 1;
   uint64_t next;
@@ -983,13 +1181,11 @@ int main(int argc, char** argv) {
   if (!BbcSessionStart(argc, argv, &status)) {
     return status;
   }
-  if (g_cpu.bbc != NULL) {
-    BbcMachineSetVolume(g_cpu.bbc, 0);
-  }
   if (!OpenWindow()) {
     BbcSessionFinish();
     return 1;
   }
+  StartAudio();
   next = MonoNs();
   while (g_running) {
     phaser_davewm_ServerMessage* msg = NULL;
@@ -1025,11 +1221,12 @@ int main(int argc, char** argv) {
     }
   }
   ReleaseAllKeys();
+  StopAudio();
   if (g_wm.window_id != 0) {
     (void)DestroyWindow();
   }
   if (g_pixels != NULL) {
-    munmap(g_pixels, (size_t)g_stride * (size_t)g_win_h);
+    munmap(g_pixels, g_map_bytes);
   }
   if (g_shm_fd >= 0) {
     close(g_shm_fd);
