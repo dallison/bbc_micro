@@ -298,6 +298,60 @@ cc_test(
     deps = [":6502_lib"],
 )
 
+filegroup(
+    name = "daveos_srcs",
+    srcs = [
+        "6502_interpreter/6502_debugger.c",
+        "6502_interpreter/6502_disassembler.c",
+        "6502_interpreter/6502_interpreter.c",
+        "6502_interpreter/6502_nmos.c",
+        "6502_interpreter/arm3.c",
+        "6502_interpreter/arm_client.c",
+        "6502_interpreter/arm_tube.c",
+        "6502_interpreter/bbc_beam_ula.c",
+        "6502_interpreter/bbc_daveos.c",
+        "6502_interpreter/bbc_hardware.c",
+        "6502_interpreter/bbc_session.c",
+        "6502_interpreter/tube.c",
+        "6502_interpreter/tube_client.c",
+        "6502_interpreter/tube_cpu.c",
+        "c_compiler/util/binary_tree.c",
+        "c_compiler/util/bitset.c",
+        "c_compiler/util/buffer.c",
+        "c_compiler/util/config.c",
+        "c_compiler/util/dstring.c",
+        "c_compiler/util/hashtable.c",
+        "c_compiler/util/list.c",
+        "c_compiler/util/map.c",
+        "c_compiler/util/set.c",
+        "c_compiler/util/vector.c",
+    ] + glob(["6502_interpreter/*.h", "c_compiler/util/*.h"]),
+)
+
+filegroup(
+    name = "bbc_b_rom_files",
+    srcs = glob(["bbc_b_rom_sockets/*"], allow_empty = True),
+)
+
+filegroup(
+    name = "bbc_master_rom_files",
+    srcs = glob(["bbc_master_rom_sockets/*"], allow_empty = True),
+)
+
+filegroup(
+    name = "bbc_disc_files",
+    srcs = glob(["games.adl", "disks/*.adl"], allow_empty = True),
+)
+
+filegroup(
+    name = "cumana_srcs",
+    srcs = [
+        "6502_interpreter/bbc_platform.h",
+        "6502_interpreter/cumana.c",
+        "6502_interpreter/cumana.h",
+    ],
+)
+
 cc_test(
     name = "6502_nmos_test",
     srcs = ["6502_interpreter/6502_nmos_test.c"],

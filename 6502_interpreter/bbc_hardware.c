@@ -6546,6 +6546,13 @@ char* BbcMachineFindRomDirectory(const char* argv0, const char* directory) {
   if (found != NULL) {
     return found;
   }
+  {
+    char packaged[PATH_MAX];
+    snprintf(packaged, sizeof(packaged), "/usr/share/bbc/%s", directory);
+    if (DirectoryExists(packaged)) {
+      return strdup(packaged);
+    }
+  }
   return NULL;
 }
 
