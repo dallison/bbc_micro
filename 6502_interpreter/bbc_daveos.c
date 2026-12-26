@@ -1092,20 +1092,20 @@ static bool OpenWindow(void) {
 }
 
 static void* AudioThread(void* unused) {
-  int16_t mono[480];
-  int16_t stereo[960];
+  int16_t mono[1024];
+  int16_t stereo[2048];
   (void)unused;
   while (g_audio_run) {
     int got = 0;
     int i;
     uint64_t t0 = MonoNs();
     if (g_ready && g_cpu.bbc != NULL) {
-      got = BbcMachineReadAudio(g_cpu.bbc, mono, 480);
+      got = BbcMachineReadAudio(g_cpu.bbc, mono, 1024);
     }
-    if (got < 480) {
-      memset(mono + got, 0, (size_t)(480 - got) * sizeof(int16_t));
+    if (got < 1024) {
+      memset(mono + got, 0, (size_t)(1024 - got) * sizeof(int16_t));
     }
-    for (i = 0; i < 480; i++) {
+    for (i = 0; i < 1024; i++) {
       stereo[i * 2] = mono[i];
       stereo[i * 2 + 1] = mono[i];
     }
@@ -1118,6 +1118,7 @@ static void* AudioThread(void* unused) {
           if (errno == EINTR) {
             continue;
           }
+          fprintf(stderr, "bbc: /dev/pcm0 write: %s\n", strerror(errno));
           g_audio_run = 0;
           break;
         }
@@ -1127,15 +1128,16 @@ static void* AudioThread(void* unused) {
         p += n;
         left -= (size_t)n;
       }
-    }
-    {
-      uint64_t elapsed = MonoNs() - t0;
-      if (elapsed < 10000000ull) {
-        struct timespec ts;
-        ts.tv_sec = 0;
-        ts.tv_nsec = (long)(10000000ull - elapsed);
+      /* Real audio devices pace write() to the sample clock (like ALSA on
+       * Linux). Only fall back to nanosleep if write() returned immediately
+       * (e.g. a non-blocking dummy sink). */
+      if (MonoNs() - t0 < 2000000ull) {
+        struct timespec ts = {0, 20000000L};
         nanosleep(&ts, NULL);
       }
+    } else {
+      struct timespec ts = {0, 20000000L};
+      nanosleep(&ts, NULL);
     }
   }
   return NULL;
@@ -1149,6 +1151,7 @@ static void StartAudio(void) {
   }
   g_audio_run = 1;
   if (pthread_create(&g_audio_thread, NULL, AudioThread, NULL) != 0) {
+    fprintf(stderr, "bbc: audio thread: %s\n", strerror(errno));
     g_audio_run = 0;
     close(g_pcm_fd);
     g_pcm_fd = -1;
