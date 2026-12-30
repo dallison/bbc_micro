@@ -30,6 +30,9 @@
 #define BBC_AUDIO_RATE 48000
 #define BBC_CPU_HZ 2000000
 #define BBC_AUDIO_RING 8192
+#if (BBC_AUDIO_RING & (BBC_AUDIO_RING - 1)) != 0
+#error BBC_AUDIO_RING must be a power of two
+#endif
 
 static const int kSoundAmp[16] = {
     32767, 26028, 20675, 16422, 13045, 10362, 8231, 6538,
@@ -146,10 +149,9 @@ struct BbcMachine {
   uint16_t noise_lfsr;
   int64_t audio_acc;
   int16_t audio_ring[BBC_AUDIO_RING];
-  int audio_r;
-  int audio_w;
+  unsigned audio_r;
+  unsigned audio_w;
   int volume;
-  pthread_mutex_t audio_mu;
   bool audio_ready;
   uint8_t adc_status;
   uint16_t adc[4];
@@ -600,16 +602,22 @@ static void SoundWriteByte(BbcMachine* bbc, uint8_t value) {
 }
 
 static void SoundPush(BbcMachine* bbc, int16_t sample) {
+  unsigned w;
+  unsigned r;
+  unsigned next;
   if (!bbc->audio_ready) {
     return;
   }
-  pthread_mutex_lock(&bbc->audio_mu);
-  int next = (bbc->audio_w + 1) % BBC_AUDIO_RING;
-  if (next != bbc->audio_r) {
-    bbc->audio_ring[bbc->audio_w] = sample;
-    bbc->audio_w = next;
+  /* Single producer (emulator) / single consumer (playback). Indices wrap
+   * with a mask because BBC_AUDIO_RING is a power of two. */
+  w = __atomic_load_n(&bbc->audio_w, __ATOMIC_RELAXED);
+  r = __atomic_load_n(&bbc->audio_r, __ATOMIC_ACQUIRE);
+  next = (w + 1u) & (BBC_AUDIO_RING - 1u);
+  if (next == r) {
+    return;
   }
-  pthread_mutex_unlock(&bbc->audio_mu);
+  bbc->audio_ring[w] = sample;
+  __atomic_store_n(&bbc->audio_w, next, __ATOMIC_RELEASE);
 }
 
 static int SoundStep(BbcMachine* bbc, int channel, int period) {
@@ -7146,9 +7154,7 @@ BbcMachine* BbcMachineCreate(void) {
   for (i = 0; i < 16; i++) {
     bbc->ula_pal[i] = 7;
   }
-  if (pthread_mutex_init(&bbc->audio_mu, NULL) == 0) {
-    bbc->audio_ready = true;
-  }
+  bbc->audio_ready = true;
   bbc->volume = 7;
   bbc->disc_listen_fd = -1;
   bbc->disc_handshake_fd = -1;
@@ -7239,9 +7245,7 @@ void BbcMachineDestroy(BbcMachine* bbc) {
     DiscRelease(&bbc->fdc.disc[i]);
     DiscRelease(&bbc->fdc.extra[i]);
   }
-  if (bbc->audio_ready) {
-    pthread_mutex_destroy(&bbc->audio_mu);
-  }
+  bbc->audio_ready = false;
   free(bbc->tape);
   free(bbc->tape_path);
   free(bbc->printed);
@@ -8113,14 +8117,17 @@ void BbcMachineSetVolume(BbcMachine* bbc, int volume) {
 int BbcMachineReadAudio(BbcMachine* bbc, int16_t* dst, int max_samples) {
   int count = 0;
   int volume;
+  unsigned r;
+  unsigned w;
   if (bbc == NULL || dst == NULL || max_samples <= 0 || !bbc->audio_ready) {
     return 0;
   }
   volume = bbc->volume;
-  pthread_mutex_lock(&bbc->audio_mu);
-  while (count < max_samples && bbc->audio_r != bbc->audio_w) {
-    int32_t sample = bbc->audio_ring[bbc->audio_r];
-    bbc->audio_r = (bbc->audio_r + 1) % BBC_AUDIO_RING;
+  r = __atomic_load_n(&bbc->audio_r, __ATOMIC_RELAXED);
+  w = __atomic_load_n(&bbc->audio_w, __ATOMIC_ACQUIRE);
+  while (count < max_samples && r != w) {
+    int32_t sample = bbc->audio_ring[r];
+    r = (r + 1u) & (BBC_AUDIO_RING - 1u);
     if (volume <= 0) {
       sample = 0;
     } else if (volume < 11) {
@@ -8128,7 +8135,7 @@ int BbcMachineReadAudio(BbcMachine* bbc, int16_t* dst, int max_samples) {
     }
     dst[count++] = (int16_t)sample;
   }
-  pthread_mutex_unlock(&bbc->audio_mu);
+  __atomic_store_n(&bbc->audio_r, r, __ATOMIC_RELEASE);
   return count;
 }
 
