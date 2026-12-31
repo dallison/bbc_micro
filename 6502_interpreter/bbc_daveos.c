@@ -87,7 +87,9 @@ static int g_ptr_y = 0;
 static bool g_ptr_valid = false;
 static bool g_focused = true;
 static int g_pcm_fd = -1;
-static volatile int g_audio_run = 0;
+static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_audio_ready = PTHREAD_COND_INITIALIZER;
+static bool g_audio_run = false;
 static pthread_t g_audio_thread;
 static int g_audio_started = 0;
 
@@ -835,6 +837,11 @@ static void Tick(bool draw) {
       break;
     }
   }
+  if (g_audio_started) {
+    pthread_mutex_lock(&g_audio_lock);
+    pthread_cond_signal(&g_audio_ready);
+    pthread_mutex_unlock(&g_audio_lock);
+  }
   if (g_cpu.bbc != NULL) {
     for (i = 0; i < 16; i++) {
       if (!g_held[i].used || g_held[i].frames <= 0) {
@@ -1092,53 +1099,49 @@ static bool OpenWindow(void) {
 }
 
 static void* AudioThread(void* unused) {
-  int16_t mono[480];
-  int16_t stereo[960];
+  // Tick generates about 20 ms of audio in a burst. Prime two ticks,
+  // then let blocking PCM writes pace playback rather than sleeping on
+  // a second clock or padding a partially generated block with silence.
+  enum { kBlock = 480, kPrime = 4 * kBlock };
+  int16_t mono[kPrime];
+  int16_t stereo[2 * kBlock];
+  int target = kPrime;
   (void)unused;
-  while (g_audio_run) {
+  for (;;) {
     int got = 0;
-    int i;
-    uint64_t t0 = MonoNs();
-    if (g_ready && g_cpu.bbc != NULL) {
-      got = BbcMachineReadAudio(g_cpu.bbc, mono, 480);
+    pthread_mutex_lock(&g_audio_lock);
+    while (g_audio_run) {
+      got += BbcMachineReadAudio(g_cpu.bbc, mono + got, target - got);
+      if (got == target) {
+        break;
+      }
+      pthread_cond_wait(&g_audio_ready, &g_audio_lock);
     }
-    if (got < 480) {
-      memset(mono + got, 0, (size_t)(480 - got) * sizeof(int16_t));
+    pthread_mutex_unlock(&g_audio_lock);
+    if (got != target) {
+      return NULL;
     }
-    for (i = 0; i < 480; i++) {
-      stereo[i * 2] = mono[i];
-      stereo[i * 2 + 1] = mono[i];
-    }
-    if (g_pcm_fd >= 0) {
+    for (int offset = 0; offset < target; offset += kBlock) {
       const uint8_t* p = (const uint8_t*)stereo;
       size_t left = sizeof(stereo);
-      while (left > 0 && g_audio_run) {
+      for (int i = 0; i < kBlock; ++i) {
+        stereo[i * 2] = mono[offset + i];
+        stereo[i * 2 + 1] = mono[offset + i];
+      }
+      while (left > 0) {
         ssize_t n = write(g_pcm_fd, p, left);
-        if (n < 0) {
-          if (errno == EINTR) {
-            continue;
-          }
-          g_audio_run = 0;
-          break;
+        if (n < 0 && errno == EINTR) {
+          continue;
         }
-        if (n == 0) {
-          break;
+        if (n <= 0) {
+          return NULL;
         }
         p += n;
         left -= (size_t)n;
       }
     }
-    {
-      uint64_t elapsed = MonoNs() - t0;
-      if (elapsed < 10000000ull) {
-        struct timespec ts;
-        ts.tv_sec = 0;
-        ts.tv_nsec = (long)(10000000ull - elapsed);
-        nanosleep(&ts, NULL);
-      }
-    }
+    target = kBlock;
   }
-  return NULL;
 }
 
 static void StartAudio(void) {
@@ -1147,9 +1150,9 @@ static void StartAudio(void) {
     fprintf(stderr, "bbc: /dev/pcm0: %s\n", strerror(errno));
     return;
   }
-  g_audio_run = 1;
+  g_audio_run = true;
   if (pthread_create(&g_audio_thread, NULL, AudioThread, NULL) != 0) {
-    g_audio_run = 0;
+    g_audio_run = false;
     close(g_pcm_fd);
     g_pcm_fd = -1;
     return;
@@ -1165,7 +1168,10 @@ static void StopAudio(void) {
     }
     return;
   }
-  g_audio_run = 0;
+  pthread_mutex_lock(&g_audio_lock);
+  g_audio_run = false;
+  pthread_cond_signal(&g_audio_ready);
+  pthread_mutex_unlock(&g_audio_lock);
   pthread_join(g_audio_thread, NULL);
   g_audio_started = 0;
   if (g_pcm_fd >= 0) {
