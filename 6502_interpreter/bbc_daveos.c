@@ -119,9 +119,25 @@ static bool PublishRequest(phaser_davewm_ClientMessage* msg) {
   return ok;
 }
 
+static void DrainPollFd(int fd) {
+  struct pollfd pfd;
+  uint64_t junk = 0;
+  if (fd < 0) {
+    return;
+  }
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  if (poll(&pfd, 1, 0) > 0) {
+    (void)read(fd, &junk, sizeof(junk));
+  }
+}
+
 static bool ReadEvent(phaser_davewm_ServerMessage** out, bool wait) {
   SubspaceMessage incoming;
   phaser_davewm_ServerMessage* msg;
+  /* Clear the trigger before reading so a later poll can block. */
+  DrainPollFd(g_wm.events.poll_fd);
   if (!subspace_read_message(&g_wm.events, &incoming, wait) ||
       incoming.buffer == NULL || incoming.length == 0) {
     return false;
@@ -576,6 +592,59 @@ static bool MakeShm(const char* name, size_t bytes) {
   g_pixels = (uint8_t*)p;
   g_map_bytes = bytes;
   return true;
+}
+
+// Original 16×16 owl for the davewm dock. Front-facing, cream on the
+// compositor plate.
+static bool SetOwlIcon(void) {
+  static const char* const rows[16] = {
+      "................", "..Y..........Y..", ".YYY........YYY.",
+      ".YYYYYYYYYYYYYY.", "YYYY.WWYYWW.YYYY", "YYYY.WKYYKW.YYYY",
+      ".YYYYYYOOYYYYYY.", ".YYYYYYYYYYYYYY.", "..YYYYYYYYYYYY..",
+      ".YY.YYYYYYYY.YY.", ".YYYYYYYYYYYYYY.", "..YYYYYYYYYYYY..",
+      "...YYYYYYYYYY...", "....YY....YY....", "...YYY....YYY...",
+      "................",
+  };
+  uint32_t pixels[16 * 16];
+  int y;
+  int x;
+  for (y = 0; y < 16; y++) {
+    for (x = 0; x < 16; x++) {
+      uint32_t c = 0x00182030u;
+      switch (rows[y][x]) {
+        case 'Y':
+          c = 0x00f0e0b0u;
+          break;
+        case 'W':
+          c = 0x00f0f4f8u;
+          break;
+        case 'K':
+          c = 0x00101820u;
+          break;
+        case 'O':
+          c = 0x00e09030u;
+          break;
+        default:
+          break;
+      }
+      pixels[y * 16 + x] = c;
+    }
+  }
+  {
+    phaser_davewm_ClientMessage* msg = phaser_davewm_ClientMessage_new(2048);
+    phaser_davewm_SetIcon* si =
+        phaser_davewm_ClientMessage_mutable_set_icon(msg);
+    bool ok;
+    phaser_davewm_SetIcon_set_id(si, g_wm.window_id);
+    phaser_davewm_SetIcon_set_width(si, 16);
+    phaser_davewm_SetIcon_set_height(si, 16);
+    phaser_davewm_SetIcon_set_pixels(si, (const uint8_t*)pixels,
+                                     sizeof(pixels));
+    phaser_davewm_SetIcon_free(si);
+    ok = PublishRequest(msg);
+    phaser_davewm_ClientMessage_free(msg);
+    return ok;
+  }
 }
 
 static bool AttachBuffer(void) {
@@ -1089,6 +1158,7 @@ static bool OpenWindow(void) {
       return false;
     }
   }
+  (void)SetOwlIcon();
   snprintf(g_shm_name, sizeof(g_shm_name), "/davewm-bbc-%u", g_wm.window_id);
   if (!MakeShm(g_shm_name, (size_t)g_stride * (size_t)g_win_h) ||
       !AttachBuffer()) {
@@ -1134,6 +1204,8 @@ static void* AudioThread(void* unused) {
           continue;
         }
         if (n <= 0) {
+          fprintf(stderr, "bbc: /dev/pcm0 write: %s\n",
+                  n < 0 ? strerror(errno) : "no progress");
           return NULL;
         }
         p += n;
@@ -1151,7 +1223,9 @@ static void StartAudio(void) {
     return;
   }
   g_audio_run = true;
-  if (pthread_create(&g_audio_thread, NULL, AudioThread, NULL) != 0) {
+  int rc = pthread_create(&g_audio_thread, NULL, AudioThread, NULL);
+  if (rc != 0) {
+    fprintf(stderr, "bbc: audio thread: %s\n", strerror(rc));
     g_audio_run = false;
     close(g_pcm_fd);
     g_pcm_fd = -1;
